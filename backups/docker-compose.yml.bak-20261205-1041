@@ -1,0 +1,267 @@
+services:
+
+  setup:
+    profiles:
+      - setup
+    build:
+      context: setup/
+      args:
+        ELASTIC_VERSION: ${ELASTIC_VERSION}
+    init: true
+    volumes:
+      - elasticsearch:/usr/share/elasticsearch/data
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-}
+      LOGSTASH_INTERNAL_PASSWORD: ${LOGSTASH_INTERNAL_PASSWORD:-}
+      KIBANA_SYSTEM_PASSWORD: ${KIBANA_SYSTEM_PASSWORD:-}
+      METRICBEAT_INTERNAL_PASSWORD: ${METRICBEAT_INTERNAL_PASSWORD:-}
+      FILEBEAT_INTERNAL_PASSWORD: ${FILEBEAT_INTERNAL_PASSWORD:-}
+      HEARTBEAT_INTERNAL_PASSWORD: ${HEARTBEAT_INTERNAL_PASSWORD:-}
+      MONITORING_INTERNAL_PASSWORD: ${MONITORING_INTERNAL_PASSWORD:-}
+      BEATS_SYSTEM_PASSWORD: ${BEATS_SYSTEM_PASSWORD:-}
+    networks:
+      - elk
+    depends_on:
+      - elasticsearch
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    build:
+      context: elasticsearch/
+      args:
+        ELASTIC_VERSION: ${ELASTIC_VERSION}
+    volumes:
+      - elasticsearch:/usr/share/elasticsearch/data
+    ports:
+      - 9200:9200
+    environment:
+      node.name: elasticsearch
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+      # Bootstrap password.
+      # Used to initialize the keystore during the initial startup of
+      # Elasticsearch. Ignored on subsequent runs.
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:-}
+      # Use single node discovery in order to disable production mode and avoid bootstrap checks.
+      # see: https://www.elastic.co/guide/en/elasticsearch/reference/current/bootstrap-checks.html
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+    networks:
+      - elk
+    restart: unless-stopped
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.15.0
+    build:
+      context: logstash/
+      args:
+        ELASTIC_VERSION: ${ELASTIC_VERSION}
+    ports:
+      - 5044:5044
+      - 50000:50000/tcp
+      - 50000:50000/udp
+      - 9600:9600
+    environment:
+      LS_JAVA_OPTS: -Xms256m -Xmx256m
+      LOGSTASH_INTERNAL_PASSWORD: ${LOGSTASH_INTERNAL_PASSWORD:-}
+    networks:
+      - elk
+    depends_on:
+      - elasticsearch
+    restart: unless-stopped
+    volumes:
+      - ./logstash/pipeline/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    build:
+      context: kibana/
+      args:
+        ELASTIC_VERSION: ${ELASTIC_VERSION}
+    ports:
+      - 5601:5601
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      KIBANA_SYSTEM_PASSWORD: ${KIBANA_SYSTEM_PASSWORD:-}
+    networks:
+      - elk
+    depends_on:
+      - elasticsearch
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+    ports:
+      - "9090:9090"
+    networks:
+      - keycloak_network
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-storage:/var/lib/grafana
+    networks:
+      - keycloak_network
+
+  postgres:
+    image: postgres:16.2
+    container_name: postgres
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - keycloak_network
+
+  keycloak-access-mgmt:
+    image: quay.io/keycloak/keycloak:26.0
+    command: start-dev
+    environment:
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres/${POSTGRES_DB}
+      KC_DB_USERNAME: ${POSTGRES_USER}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      KC_LOG_LEVEL: "info,io.vertx:debug"
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - keycloak_network
+
+  invoice-service:
+    image: course20/invoice-service:6.0
+    ports:
+      - "7002:7002"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/citizix_db
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      LOGSTASH_HOST: logstash
+      LOGSTASH_PORT: 50000
+      ELASTIC_APM_SERVICE_NAME: invoice-service
+      ELASTIC_APM_SERVER_URL: http://apm-server:8200
+      ELASTIC_APM_APPLICATION_PACKAGES: com.invoice.service
+
+
+    networks:
+      - keycloak_network
+      - elk
+    depends_on:
+      - postgres
+      - logstash
+      - apm-server
+      - fleet-server
+
+  user-service:
+    image: course20/user-service:3.0
+    ports:
+      - "7001:7001"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/citizix_db
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      LOGSTASH_HOST: logstash
+      LOGSTASH_PORT: 50000
+      ELASTIC_APM_SERVICE_NAME: user-service
+      ELASTIC_APM_SERVER_URL: http://apm-server:8200
+      ELASTIC_APM_APPLICATION_PACKAGES: com.user.service
+      INVOICE_SERVICE_URL: http://invoice-service:7002
+
+    networks:
+      - keycloak_network
+      - elk
+    depends_on:
+      - postgres
+      - logstash
+      - apm-server
+      - fleet-server
+
+  api-gateway:
+    image: course20/api-gateway:3.0
+    ports:
+      - "6500:6500"
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER_URI: http://keycloak-access-mgmt:8080/realms/retail
+      SECURITY_JWT: http://keycloak-access-mgmt:8080/realms/retail/protocol/openid-connect/certs
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: host.docker.internal:29092,host.docker.internal:29093,host.docker.internal:29094
+      LOGSTASH_HOST: logstash
+      LOGSTASH_PORT: 50000
+      ELASTIC_APM_SERVICE_NAME: invoice-service
+      ELASTIC_APM_SERVER_URL: http://apm-server:8200
+      ELASTIC_APM_APPLICATION_PACKAGES: com.invoice.service
+    networks:
+      - keycloak_network
+      - elk
+    depends_on:
+      - postgres
+      - logstash
+      - apm-server
+      - fleet-server
+
+  product-service:
+    image: course20/product-service:2.0
+    ports:
+      - "7003:7003"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/citizix_db
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      SPRING_JPA_DATABASE_PLATFORM: org.hibernate.dialect.PostgreSQLDialect
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: host.docker.internal:29092,host.docker.internal:29093,host.docker.internal:29094
+      LOGSTASH_HOST: logstash
+      LOGSTASH_PORT: 50000
+      ELASTIC_APM_SERVICE_NAME: product-service
+      ELASTIC_APM_SERVER_URL: http://apm-server:8200
+      ELASTIC_APM_APPLICATION_PACKAGES: com.product
+      MANAGEMENT_METRICS_TAGS_APPLICATION: product-service
+    networks:
+      - keycloak_network
+      - elk
+    depends_on:
+      - postgres
+      - logstash
+      - apm-server
+      - fleet-server
+
+
+networks:
+  elk:
+    driver: bridge
+
+  keycloak_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+  elasticsearch:
+    driver: local
+  grafana-storage:
+    driver: local
+

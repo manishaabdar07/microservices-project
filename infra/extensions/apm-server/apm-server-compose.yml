@@ -1,0 +1,24 @@
+# Standalone APM Server (no Fleet). Works with Elasticsearch security disabled.
+# Receives traces from the Elastic APM Java agent (port 8200) and writes them to
+# Elasticsearch, where Kibana shows them under Observability -> APM -> Services.
+#
+# Run together with the main file (do NOT also include extensions/fleet/*):
+#   docker compose -f docker-compose.yml -f extensions/apm-server/apm-server-compose.yml up -d
+services:
+  apm-server:
+    image: docker.elastic.co/apm/apm-server:${ELASTIC_VERSION}
+    command:
+      - apm-server
+      - -e
+      - -E
+      - apm-server.host=0.0.0.0:8200
+      - -E
+      - output.elasticsearch.hosts=["http://elasticsearch:9200"]
+    ports:
+      - 8200:8200
+    networks:
+      - elk
+      - keycloak_network
+    depends_on:
+      - elasticsearch
+    restart: unless-stopped
